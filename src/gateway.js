@@ -287,7 +287,7 @@ data: [DONE]
         const err = up.errorBody ?? parseUpstreamError(up.status, await readText(up.stream, 1024 * 1024).catch(() => ''));
         metrics.providerFailure(p.id, up.status, err.message);
         log.warn(`${id} ${p.name} respondeu ${up.status}: ${err.message}`);
-        const hint = account.explain(up.status, err.message);
+        const hint = account.explain(up.status, err.message, p);
         lastErr = { status: up.status, message: hint?.message.message ?? err.message, said: hint?.message, target, retryAfter: up.headers['retry-after'] };
 
         if (up.status === 401 || up.status === 403) {

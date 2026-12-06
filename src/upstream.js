@@ -37,8 +37,13 @@ export function send({ url, method = 'POST', headers = {}, body, timeoutMs, allo
       method,
       agent: agents[`${u.protocol}${!!allowPrivate}`],
       lookup: safeLookup(allowPrivate),
-      headers: { accept: 'application/json, text/event-stream', 'accept-encoding': 'gzip, br', 'user-agent': 'rotaz/1.0',
-        ...(data && { 'content-type': 'application/json', 'content-length': data.length }), ...headers },
+      headers: (() => {
+        // `null` num header do provedor remove o padrão (ex.: o Cloud Code não recebe `accept`).
+        const merged = { accept: 'application/json, text/event-stream', 'accept-encoding': 'gzip, br', 'user-agent': 'rotaz/1.0',
+          ...(data && { 'content-type': 'application/json', 'content-length': data.length }), ...headers };
+        for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];
+        return merged;
+      })(),
     });
     let settled = false;
     const fail = (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } };

@@ -51,7 +51,11 @@ function addContent(contents, role, parts) {
   else contents.push({ role, parts });
 }
 
-function userParts(content, contents) {
+/**
+ * `called`: id de cada tool_use já visto -> nome da ferramenta no Gemini. A resposta leva o mesmo id e o mesmo nome da
+ * chamada; os modelos Claude do Cloud Code recusam a chamada sem id ("tool_use.id: Field required").
+ */
+function userParts(content, contents, called) {
   const rest = [];
   const results = [];
   for (const b of blocks(content)) {
@@ -65,7 +69,8 @@ function userParts(content, contents) {
         }
         const text = texts.join('\n') || (media.length ? '[imagem anexada na mensagem seguinte]' : '');
         // functionResponse.response precisa ser objeto.
-        results.push({ functionResponse: { name: b.tool_use_name || b.tool_use_id || 'tool', response: { result: b.is_error ? `[erro da ferramenta] ${text}` : text } } });
+        const id = typeof b.tool_use_id === 'string' && b.tool_use_id ? b.tool_use_id : undefined;
+        results.push({ functionResponse: { ...(id && { id }), name: called.get(id) ?? 'tool', response: { result: b.is_error ? `[erro da ferramenta] ${text}` : text } } });
         rest.push(...media);
         break;
       }
@@ -79,14 +84,17 @@ function userParts(content, contents) {
   addContent(contents, 'user', [...results, ...rest]);
 }
 
-function assistantParts(content, contents, names) {
+function assistantParts(content, contents, names, called) {
   const parts = [];
   for (const b of blocks(content)) {
     if (b?.type === 'text') { pushPart(parts, { text: b.text }); continue; }
     if (b?.type !== 'tool_use') continue; // thinking não tem equivalente no Cloud Code
     const sig = toolExtras.get(b.id)?.google?.thought_signature ?? THOUGHT_SENTINEL;
+    const name = toolName(names, b.name);
+    const id = typeof b.id === 'string' && b.id ? b.id : undefined;
+    if (id) called.set(id, name);
     parts.push({
-      functionCall: { name: toolName(names, b.name), args: b.input && typeof b.input === 'object' ? b.input : {} },
+      functionCall: { ...(id && { id }), name, args: b.input && typeof b.input === 'object' ? b.input : {} },
       thoughtSignature: sig,
     });
   }
@@ -146,11 +154,12 @@ export function anthropicRequestToGemini(body, t) {
   const names = new ToolNames();
   const contents = [];
   const inlineSystem = [];
+  const called = new Map();
 
   for (const m of body.messages ?? []) {
     if (m.role === 'system') { inlineSystem.push(m.content); continue; }
-    if (m.role === 'assistant') assistantParts(m.content, contents, names);
-    else userParts(m.content, contents, names);
+    if (m.role === 'assistant') assistantParts(m.content, contents, names, called);
+    else userParts(m.content, contents, called);
   }
 
   // O Cloud Code exige que a conversa comece e termine com o usuário.

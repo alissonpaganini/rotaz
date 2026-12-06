@@ -286,3 +286,21 @@ export async function beforeRequest(provider, model, cred, prep) {
 }
 
 export const forceStreamOf = (provider) => !!specOf(provider.oauth)?.forceStream;
+
+/** Recusa por falta de saldo (402) com a orientação da ficha, quando ela tem uma. */
+export function explainOAuth(provider, status, message) {
+  const spec = specOf(provider.oauth);
+  if (status === 402 && spec?.noBalance) return { status: 'rate_limited', message: new LocalError(spec.noBalance) };
+  return null;
+}
+
+/** O provedor informa o saldo de cada conta (hoje, a DeepSeek Platform). */
+export const hasBalance = (provider) => typeof specOf(provider.oauth)?.balance === 'function';
+
+/** Saldo de uma conta conectada, pela ficha do provedor; renova o acesso antes se preciso. */
+export async function accountBalance(store, provider, keyRecord) {
+  const spec = specOf(provider.oauth);
+  if (typeof spec?.balance !== 'function') return null;
+  const cred = await oauthCredential(store, provider, keyRecord);
+  return spec.balance(cred, httpCall);
+}

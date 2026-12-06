@@ -15,7 +15,7 @@ import { dayKey as dayKeyOf } from './budget.js';
 import { exportProfile, inspectBackup, importProfile } from './backup.js';
 import { UpdateChecker } from './updates.js';
 import * as claudeDesktop from './claude-desktop.js';
-import { beginLogin, loginStatus, handleCallback } from './providers/oauth/engine.js';
+import { beginLogin, loginStatus, handleCallback, hasBalance, accountBalance } from './providers/oauth/engine.js';
 import { newPkce, buildAuthUrl, rememberLogin, takeLogin, exchangeCode, discoverProject, fetchUserInfo, credentialFor, fetchModelCatalog } from './providers/antigravity.js';
 
 /** Versão do Rotaz: o app de desktop informa a dele; no terminal, vem do package.json. */
@@ -80,6 +80,7 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
   const guard = new LoginGuard();
   const tests = new Map();       // modelId -> último resultado de teste (em memória)
   const discovered = new Map();  // provedor+URL -> lista de modelos do provedor, por 1 h
+  const balances = new Map();    // provedor com saldo por conta -> saldo de cada conta, por 1 min
   const quotas = new Map();      // provedor Antigravity -> cota por modelo, por 1 min
   const updates = new UpdateChecker({ store, log, currentVersion: appVersion() });
   // Primeiro acesso: o código de configuração fica em memória e num arquivo só do usuário, até a senha ser criada.
@@ -195,7 +196,7 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
     ['POST', /^\/api\/stats\/reset$/, () => { metrics.reset(); return { ok: true }; }],
     ['GET', /^\/api\/presets$/, () => ({ presets: PRESETS, categories: CATEGORIES })],
     ['GET', /^\/api\/providers$/, (b, params, lang) => ({
-      providers: store.publicProviders().map((p) => ({ ...p, models: p.models.map((m) => ({ ...m, lastTest: localizeTest(lang, tests.get(m.id)) ?? null, learnedMaxImages: gateway.learnedImages.get(m.id) ?? null })) })),
+      providers: store.publicProviders().map((p) => ({ ...p, balance: p.type === 'oauth' && hasBalance(p), models: p.models.map((m) => ({ ...m, lastTest: localizeTest(lang, tests.get(m.id)) ?? null, learnedMaxImages: gateway.learnedImages.get(m.id) ?? null })) })),
       routing: store.routing, aliases: store.aliases(),
     })],
     ['POST', /^\/api\/providers$/, (b) => ({ id: store.addProvider(b).id })],
@@ -254,6 +255,22 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
       quotas.set(id, entry);
       return entry;
     }],
+    // Saldo de cada conta, quando o provedor informa (DeepSeek Platform): o painel mostra antes de a API recusar por falta de saldo.
+    ['GET', /^\/api\/providers\/([\w-]+)\/balance$/, async (b, [id]) => {
+      const p = store.provider(id);
+      if (!p) throw new HttpError(404, 'Provedor não encontrado.');
+      if (p.type !== 'oauth' || !hasBalance(p)) throw new HttpError(400, 'Este provedor não informa saldo.');
+      const keys = p.keys.map((k) => k.id).join();
+      const hit = balances.get(id);
+      if (hit && hit.keys === keys && Date.now() - hit.at < 60000) return hit;
+      const accounts = await Promise.all(p.keys.map(async (k) => {
+        try { return { keyId: k.id, ...(await accountBalance(store, p, k)) }; }
+        catch (e) { return { keyId: k.id, error: e.message }; }
+      }));
+      const entry = { at: Date.now(), keys, accounts };
+      balances.set(id, entry);
+      return entry;
+    }],
     ['PUT', /^\/api\/routing$/, (b) => { store.updateRouting(b); return store.routing; }],
     // Backup do perfil (src/backup.js). A senha, quando existe, só cifra as chaves dentro do arquivo.
     ['POST', /^\/api\/backup\/export$/, (b) => exportProfile(store, { password: b.password, appVersion: appVersion() })],
@@ -306,6 +323,20 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
       return { ok: true };
     }],
   ];
+
+  /**
+   * Esqueci a senha: apaga a senha do painel, encerra as sessões abertas e gera um código de primeiro acesso novo.
+   * Só é chamada por quem já controla esta máquina (o menu da bandeja do app); não existe rota HTTP para isso.
+   * Provedores, chaves, rotas e o token do gateway ficam como estão.
+   */
+  function resetPassword() {
+    store.clearPassword();
+    sessions.clear();
+    state.setupToken = randomToken(18);
+    fs.writeFileSync(setupFile, state.setupToken, { mode: 0o600 });
+    log.warn('senha do painel redefinida pelo app; aguardando uma senha nova');
+    return state.setupToken;
+  }
 
   function checkPassword(pw) {
     if (typeof pw !== 'string' || pw.length < 10 || pw.length > 200) throw new HttpError(400, 'A senha deve ter entre 10 e 200 caracteres.');
@@ -410,7 +441,8 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
       log.info(`conta Google conectada em ${p.name}: ${email ?? '(sem e-mail)'} · project ${d.projectId || 'pendente'}`);
       const message = d.projectId
         ? new LocalError('{0} agora alimenta o provedor {1}.', email ?? 'A conta Google', p.name)
-        : new LocalError('{0} conectada. O projeto do Cloud Code ainda está sendo criado e aparece em alguns minutos.', email ?? 'A conta Google');
+        // Sem projeto a conta não atende: quase sempre é verificação pendente no app oficial.
+        : new LocalError('{0} conectada, mas sem projeto no Cloud Code: abra o Antigravity oficial com este e-mail, conclua a verificação que ele mostrar e teste de novo. As outras contas continuam atendendo.', email ?? 'A conta Google');
       settleLogin(state, { status: 'ok', email, message: message.message });
       oauthPage(res, 200, lang, { ok: true, providerId: p.id, email, title: 'Conta conectada', message });
     } catch (e) {
@@ -560,5 +592,5 @@ export function createAdmin({ store, metrics, log, limiter, gateway, budget, onR
     }
   }
 
-  return { handle, setupToken: () => state.setupToken, setupFile };
+  return { handle, setupToken: () => state.setupToken, setupFile, resetPassword };
 }

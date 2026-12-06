@@ -4,17 +4,55 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { LocalError, K } from './i18n.js';
 
-const PS = (script, input) => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-  input, encoding: 'utf8', windowsHide: true, timeout: 30000,
-});
-const DPAPI = (op) => `Add-Type -AssemblyName System.Security; $i=[Console]::In.ReadToEnd().Trim(); ` +
-  `[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${op}([Convert]::FromBase64String($i),$null,'CurrentUser'))`;
+// O DPAPI do Windows é chamado pelo PowerShell. Primeiro pelo caminho do sistema (não depende do PATH, que
+// instaladores e "otimizadores" às vezes estragam), depois pelo PATH e, por fim, pelo PowerShell 7.
+const powershells = () => {
+  const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  return [path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), 'powershell.exe', 'pwsh.exe'];
+};
+// O motivo da falha sai como código de saída: as mensagens do PowerShell mudam com o idioma do Windows; os códigos, não.
+// 3 = PowerShell em modo restrito (política da máquina); 5 = o próprio DPAPI recusou; 6 = outro erro.
+const DPAPI = (op) => `$ErrorActionPreference='Stop'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 3 }; ` +
+  `try { Add-Type -AssemblyName System.Security } catch { }; $i=[Console]::In.ReadToEnd().Trim(); ` +
+  `try { [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${op}([Convert]::FromBase64String($i),$null,'CurrentUser')) } ` +
+  `catch { if ($_.Exception.GetBaseException() -is [Security.Cryptography.CryptographicException]) { exit 5 }; exit 6 }`;
 
-function dpapi(op, b64) {
-  const r = PS(DPAPI(op), b64);
-  if (r.status !== 0 || !r.stdout?.trim()) throw new Error(`DPAPI ${op} falhou`);
-  return r.stdout.trim();
+const WHY = {
+  missing: K('O Windows PowerShell não foi encontrado neste computador. O Rotaz precisa dele para proteger a chave mestra.'),
+  timeout: K('O Windows PowerShell demorou demais para responder. Um antivírus pode estar segurando a execução. Tente abrir o Rotaz de novo.'),
+  restricted: K('Uma política de segurança deste computador restringe o PowerShell e impede o Rotaz de proteger a chave mestra.'),
+  refused: K('O Windows não decifrou a chave mestra desta pasta de dados: ela foi criada por outro usuário ou em outro computador. Nada foi alterado.'),
+  failed: K('O Rotaz não conseguiu usar a proteção de chaves do Windows (erro {0}). Um antivírus ou uma política de segurança pode estar bloqueando o PowerShell.'),
+};
+/** Falha ao usar o DPAPI. `op` é Protect (criar a chave) ou Unprotect (ler); `why` diz o motivo; `tech` é o detalhe para suporte. */
+export class DpapiError extends LocalError {
+  constructor(op, why, detail, tech = '') {
+    super(WHY[why], detail);
+    this.code = 'DPAPI_UNAVAILABLE';
+    this.op = op;
+    this.why = why;
+    this.tech = tech;
+  }
+}
+
+/** Protege ou lê um valor (base64) com o DPAPI da conta do Windows. O valor só passa pela entrada padrão. */
+export function dpapi(op, b64, exes = powershells()) {
+  let last = { why: 'missing', detail: '', tech: '' };
+  for (const exe of exes) {
+    const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', DPAPI(op)], { input: b64, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const out = r.stdout?.trim() ?? '';
+    if (r.status === 0 && /^[A-Za-z0-9+/]+=*$/.test(out)) return out;
+    if (r.error?.code === 'ENOENT') continue; // este PowerShell não existe aqui: tenta o próximo
+    const detail = String(r.error?.code ?? r.signal ?? r.status);
+    const tech = `${path.basename(exe)}: ${detail} ${String(r.stderr ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)}`.trim();
+    if (r.error?.code === 'ETIMEDOUT') { last = { why: 'timeout', detail, tech }; break; }
+    if (r.status === 3) { last = { why: 'restricted', detail, tech }; break; } // política da máquina: vale para qualquer PowerShell
+    if (r.status === 5) { last = { why: op === 'Unprotect' ? 'refused' : 'failed', detail: 'DPAPI', tech }; break; }
+    last = { why: 'failed', detail, tech };
+  }
+  throw new DpapiError(op, last.why, last.detail, last.tech);
 }
 
 /** Resolve a chave mestra sem nunca registrá-la. */

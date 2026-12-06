@@ -2,6 +2,26 @@
 
 O que mudou em cada versão do Rotaz. Os instaladores ficam nas [Releases](https://github.com/alissonpaganini/rotaz/releases).
 
+## 1.2.1 · 6 de dezembro de 2026
+
+### Novo
+
+- **Redefinir a senha do painel.** Esqueceu a senha? O menu do ícone do Rotaz, perto do relógio, tem **Redefinir a senha do painel**. O app pede confirmação e abre a tela para criar a senha nova. Provedores, chaves, rotas e o token do gateway continuam como estão.
+- **Saldo das contas da DeepSeek.** A lista de contas da DeepSeek Platform mostra o saldo de cada uma, de recarga e de bônus, e avisa quando a conta está sem saldo.
+
+### Melhorias
+
+- **Erros do Google com o motivo.** Quando o Gemini ou o Antigravity recusam um pedido, a mensagem traz o motivo, a cota atingida e o tempo de espera, em vez de só "Resource has been exhausted".
+- **Antigravity mais estável.** O Rotaz acompanha a versão do aplicativo oficial, tenta de novo sem o projeto de cota quando o Google o recusa e explica o que fazer quando a conta ainda não tem projeto no Cloud Code.
+- **Conta da DeepSeek sem saldo.** Quando a DeepSeek recusa um pedido por falta de saldo, o Rotaz diz qual conta recarregar.
+- **Erros da chave mestra.** Se o Rotaz não consegue proteger ou ler a chave que guarda as suas chaves de API, a mensagem diz o motivo e traz um detalhe para colar no pedido de ajuda.
+
+### Correções
+
+- **"Rotaz não conseguiu iniciar: DPAPI Protect falhou" (Windows).** O app não abria em computadores onde o Windows PowerShell não roda, por antivírus, política de segurança ou PATH alterado. Agora o Rotaz encontra o PowerShell pelo caminho do sistema e, se ele não funcionar, protege a chave direto pelo Windows.
+- **Exportar perfil não salvava no app.** A janela de salvar abria escondida atrás do Rotaz e o painel avisava que tinha exportado. Agora ela abre presa à janela do app, e o aviso só aparece depois que o arquivo é salvo, com o nome dele.
+- Modelos Claude pelo Antigravity recusavam o resultado de ferramentas com "tool_use.id: Field required".
+
 ## 1.2.0 · 17 de novembro de 2026
 
 ### Novo

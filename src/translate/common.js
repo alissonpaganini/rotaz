@@ -94,8 +94,32 @@ export const anthropicErrorType = (s) => ANTHROPIC_TYPES[s] ?? (s >= 500 ? 'api_
 export function parseUpstreamError(status, text) {
   const j = safeParse(text);
   const e = Array.isArray(j) ? j[0]?.error : j?.error;
-  const message = (typeof e === 'string' ? e : e?.message) ?? j?.message ?? j?.detail ?? (String(text || '').slice(0, 300) || `Provedor respondeu HTTP ${status}`);
+  let message = (typeof e === 'string' ? e : e?.message) ?? j?.message ?? j?.detail ?? (String(text || '').slice(0, 300) || `Provedor respondeu HTTP ${status}`);
+  // Erros do Google (Gemini, Antigravity) trazem o motivo à parte: sem ele, todo 429 diz só "Resource has been exhausted".
+  const google = typeof e === 'object' ? googleDetails(e) : null;
+  if (google) message = `${message} [${google}]`;
   return { status, message: redact(String(message)).slice(0, 2000), code: (typeof e === 'object' && (e?.code ?? e?.type)) || null };
+}
+
+/**
+ * Resumo dos detalhes de um erro do Google: status, motivo (ErrorInfo), cota atingida (QuotaFailure ou metadata) e a
+ * espera pedida (RetryInfo, escrita como "retry in 12s" para o cálculo de espera do gateway). Null quando não há nada.
+ */
+function googleDetails(e) {
+  const details = Array.isArray(e.details) ? e.details : [];
+  const of = (kind) => details.find((d) => typeof d?.['@type'] === 'string' && d['@type'].endsWith(kind));
+  const info = of('ErrorInfo');
+  const quota = of('QuotaFailure')?.violations?.[0];
+  const retry = of('RetryInfo')?.retryDelay;
+  const metric = quota?.quotaMetric ?? quota?.quotaId ?? info?.metadata?.quota_metric ?? info?.metadata?.quota_limit;
+  const parts = [
+    typeof e.status === 'string' && e.status,
+    typeof info?.reason === 'string' && info.reason,
+    typeof metric === 'string' && `quota ${metric}`,
+    typeof info?.metadata?.model === 'string' && `model ${info.metadata.model}`,
+    typeof retry === 'string' && /^\d+(\.\d+)?s$/.test(retry) && `retry in ${retry}`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
 }
 
 export const toAnthropicError = (status, message) => ({ type: 'error', error: { type: anthropicErrorType(status), message } });

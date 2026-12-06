@@ -1,8 +1,8 @@
 // O que muda por tipo de credencial: como o item de `keys` vira credencial, como esquecer o acesso recusado,
 // o que fazer antes de cada pedido e o que dizer quando falta conta. Gateway, teste e catálogo usam só isto.
 import { K } from '../i18n.js';
-import { credentialFor, explainError } from './antigravity.js';
-import { oauthCredential, forgetOAuth, beforeRequest } from './oauth/engine.js';
+import { credentialFor, explainError, markQuotaProjectDropped } from './antigravity.js';
+import { oauthCredential, forgetOAuth, beforeRequest, explainOAuth } from './oauth/engine.js';
 
 const API_KEY = {
   credential: (store, p, k) => (k ? store.keyValue(p, k) : null),
@@ -19,7 +19,13 @@ const BY_TYPE = {
     ...API_KEY,
     credential: credentialFor,
     explain: explainError,
-    forget: (store, p, k) => store.forgetAccessToken(p, k),
+    forget: (store, p, k) => {
+      // 403 do Cloud Code: além de limpar o token, a conta passa a omitir o header de projeto
+      // de cota na próxima tentativa (equivale ao "reintenta sem x-goog-user-project" da IDE).
+      const cred = store.credentialOf(p, k);
+      markQuotaProjectDropped(cred?.email ?? cred?.projectId);
+      store.forgetAccessToken(p, k);
+    },
     missing: K('Conecte uma conta Google neste provedor.'),
     missingForModels: K('Conecte uma conta Google antes de buscar modelos.'),
   },
@@ -27,7 +33,7 @@ const BY_TYPE = {
     credential: oauthCredential,
     forget: forgetOAuth,
     before: beforeRequest,
-    explain: () => null,
+    explain: (status, message, provider) => explainOAuth(provider, status, message),
     missing: K('Conecte uma conta neste provedor.'),
     missingForModels: K('Conecte uma conta antes de buscar modelos.'),
   },

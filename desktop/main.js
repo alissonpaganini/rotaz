@@ -157,20 +157,51 @@ function repairStartMenuShortcut() {
 app.on('second-instance', () => showWindow());
 
 /**
+ * No Windows, o cofre do Electron guarda a própria chave em userData/Local State, e o Chromium só grava esse
+ * arquivo alguns segundos depois (ou ao sair). Até lá, master.safe.pending marca que a chave mestra ainda não é
+ * durável: se o app for encerrado à força nesse intervalo (queda de energia, por exemplo), a próxima abertura
+ * recomeça com uma chave nova em vez de ficar sem abrir.
+ */
+function confirmVaultOnDisk(pending) {
+  const durable = () => { try { return !!JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'Local State'), 'utf8')).os_crypt?.encrypted_key; } catch { return false; } };
+  const check = () => { if (!durable()) return false; fs.rmSync(pending, { force: true }); return true; };
+  if (check()) return;
+  const t = setInterval(() => { if (check()) clearInterval(t); }, 2000);
+  t.unref();
+}
+/**
  * Chave mestra. No Windows usa o DPAPI, como a versão de terminal (assim a pasta de dados é a mesma
  * para os dois). No macOS e no Linux, uma chave aleatória guardada pelo cofre do sistema (safeStorage).
+ *
+ * O DPAPI da versão de terminal passa pelo PowerShell, que em alguns computadores não roda (antivírus, política
+ * da empresa, PATH estragado). Nesse caso, e só quando ainda não existe chave (`force`, na primeira abertura), o
+ * Windows também usa o cofre do Electron, que chama o DPAPI direto, sem PowerShell. Nas aberturas seguintes o
+ * arquivo master.safe indica essa escolha.
  */
-function prepareMasterKey() {
-  if (process.platform === 'win32' || process.env.GATEWAY_MASTER_KEY) return undefined;
+function prepareMasterKey({ force = false } = {}) {
+  if (process.env.GATEWAY_MASTER_KEY) return undefined;
+  const file = path.join(dataDir, 'master.safe'), pending = `${file}.pending`;
+  if (process.platform === 'win32' && !force && (fs.existsSync(path.join(dataDir, 'master.dpapi')) || !fs.existsSync(file))) return undefined;
   if (!safeStorage.isEncryptionAvailable()) return undefined; // cai no arquivo 0600 da versão de terminal
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const file = path.join(dataDir, 'master.safe');
-  let key;
-  if (fs.existsSync(file)) key = safeStorage.decryptString(fs.readFileSync(file));
-  else {
+  let key = null;
+  if (fs.existsSync(file)) {
+    try { key = safeStorage.decryptString(fs.readFileSync(file)); }
+    catch {
+      if (!fs.existsSync(pending)) throw new i18n.LocalError('O cofre do sistema não decifrou a chave mestra desta pasta de dados: ela foi criada por outro usuário ou em outro computador. Nada foi alterado.');
+      // A chave do cofre nunca chegou ao disco (ver confirmVaultOnDisk): nada cifrado com ela pode ser lido, e só
+      // existia o que foi criado naqueles segundos. Recomeça, deixando a configuração antiga de lado.
+      const cfg = path.join(dataDir, 'config.json');
+      if (fs.existsSync(cfg)) fs.renameSync(cfg, path.join(dataDir, `config.ilegivel-${Date.now()}.json`));
+      fs.rmSync(file, { force: true });
+    }
+  }
+  if (!key) {
     key = crypto.randomBytes(32).toString('base64');
+    if (process.platform === 'win32') fs.writeFileSync(pending, '', { mode: 0o600 }); // antes da chave: nunca há chave sem a marca
     fs.writeFileSync(file, safeStorage.encryptString(key), { mode: 0o600 });
   }
+  if (fs.existsSync(pending)) confirmVaultOnDisk(pending);
   process.env.GATEWAY_MASTER_KEY = key; // só existe dentro deste processo
   return 'keychain';
 }
@@ -201,9 +232,19 @@ async function startGateway() {
     label: 'Iniciar com o sistema',
     set: (enabled) => { setLoginItem(enabled); buildTrayMenu(); },
   });
-  const keySourceName = prepareMasterKey();
+  let keySourceName = prepareMasterKey();
   const port = process.env.ROTAZ_PORT !== undefined ? Number(process.env.ROTAZ_PORT) : undefined;
-  const instance = createServer({ dataDir, port, quiet: true, desktop: true, keySourceName });
+  const open = () => createServer({ dataDir, port, quiet: true, desktop: true, keySourceName });
+  let instance;
+  try { instance = open(); } catch (e) {
+    // Windows onde o PowerShell não roda: na criação da chave (nada gravado ainda), ela vai para o cofre do Electron.
+    // Com a chave já criada pelo DPAPI (Unprotect), não há troca possível: o erro explica o motivo.
+    if (e.code !== 'DPAPI_UNAVAILABLE' || e.op !== 'Protect') throw e;
+    keySourceName = prepareMasterKey({ force: true });
+    if (!keySourceName) throw e;
+    instance = open();
+    instance.log.warn(`DPAPI pelo PowerShell indisponível (${e.why}${e.tech ? `: ${e.tech}` : ''}); chave mestra guardada no cofre do app`);
+  }
   try {
     await instance.listen();
   } catch (e) {
@@ -325,6 +366,38 @@ ipcMain.handle('rotaz:splash', (e, seen) => {
   if (seen === true) { savePrefs({ splashSeen: true }); return false; }
   return process.env.ROTAZ_SPLASH === 'always' || !prefs.splashSeen;
 });
+/**
+ * Exportar perfil. O download de um blob pelo Chromium abria uma janela "Salvar como" sem dono, com o endereço
+ * blob: no título, que ficava atrás do Rotaz maximizado: parecia que nada acontecia. Aqui a janela de salvar é
+ * do sistema, presa à do Rotaz, e só o arquivo escolhido nela é gravado. O conteúdo tem de ser um backup do Rotaz.
+ */
+const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+ipcMain.handle('rotaz:save-profile', async (e, text, name) => {
+  if (!fromPanel(e)) throw new Error('Origem não autorizada.');
+  if (typeof text !== 'string' || !text || Buffer.byteLength(text) > MAX_BACKUP_BYTES) throw new Error(T('Este arquivo não é um backup do Rotaz.'));
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  if (parsed?.kind !== 'rotaz-backup') throw new Error(T('Este arquivo não é um backup do Rotaz.'));
+  const base = String(name ?? '').replace(/[^\w.-]/g, '').replace(/^\.+/, '').slice(0, 80).replace(/\.json$/i, '') || 'rotaz-perfil';
+  const dir = prefs.exportDir && fs.existsSync(prefs.exportDir) ? prefs.exportDir : app.getPath('documents');
+  const opts = { title: T('Salvar o perfil do Rotaz'), defaultPath: path.join(dir, `${base}.json`), buttonLabel: T('Salvar'),
+    filters: [{ name: T('Backup do Rotaz'), extensions: ['json'] }], properties: ['showOverwriteConfirmation', 'createDirectory'] };
+  const r = win && !win.isDestroyed() ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+  if (r.canceled || !r.filePath) return { saved: false };
+  const file = /\.json$/i.test(r.filePath) ? r.filePath : `${r.filePath}.json`;
+  const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text, { mode: 0o600 }); // pode levar as chaves cifradas: só o dono lê
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    gateway?.log.warn(`exportar perfil: não foi possível gravar (${err.code ?? err.message})`);
+    throw new Error(T('Não foi possível salvar o arquivo nessa pasta. Escolha outra.'));
+  }
+  try { savePrefs({ exportDir: path.dirname(file) }); } catch { /* só a lembrança da pasta */ }
+  return { saved: true, name: path.basename(file) };
+});
+
 ipcMain.handle('rotaz:close-action', (e, value) => {
   if (!fromPanel(e)) throw new Error('Origem não autorizada.');
   if (value !== undefined) setCloseAction(value);
@@ -437,9 +510,37 @@ function buildTrayMenu() {
       { label: T('Encerrar o Rotaz'), type: 'radio', checked: closeAction() === 'quit', click: () => setCloseAction('quit') },
     ] },
     { label: T('Abrir pasta de dados'), enabled: !!gateway, click: () => shell.openPath(dataDir) },
+    { label: T('Redefinir a senha do painel…'), enabled: !!gateway, click: resetPanelPassword },
     { type: 'separator' },
     { label: T('Sair do Rotaz'), click: () => { quitting = true; app.quit(); } },
   ].filter(Boolean)));
+}
+
+/**
+ * Esqueci a senha. Só pelo menu da bandeja, que é de quem usa esta máquina (quem abre a bandeja já poderia
+ * editar a pasta de dados). Pede confirmação, apaga a senha, encerra as sessões e abre a tela de criar a nova,
+ * já com o código de primeiro acesso. Provedores, chaves, rotas e o token do gateway não mudam.
+ */
+let resetting = false;
+async function resetPanelPassword() {
+  if (!gateway || resetting) return;
+  resetting = true;
+  try {
+    showWindow();
+    const opts = {
+      type: 'warning', title: T('Redefinir a senha do painel'),
+      message: T('Criar uma senha nova para o painel?'),
+      detail: T('A senha atual deixa de valer e quem estiver com o painel aberto precisa entrar de novo. Provedores, chaves de API, rotas e o token do gateway continuam como estão: o Claude Code e os outros apps seguem funcionando.'),
+      buttons: [T('Redefinir a senha'), T('Cancelar')], defaultId: 1, cancelId: 1, noLink: true,
+    };
+    const { response } = win && !win.isDestroyed() ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts);
+    if (response !== 0 || !gateway) return;
+    const token = gateway.resetPassword();
+    // Só muda o fragmento, então não se espera o carregamento (o painel recarrega sozinho ao receber #setup=).
+    if (win && !win.isDestroyed()) { win.loadURL(`${panelUrl}#setup=${token}`).catch(() => {}); showWindow(); }
+  } catch (e) {
+    dialog.showErrorBox(T('Redefinir a senha do painel'), i18n ? i18n.tr(lang(), e) : e.message);
+  } finally { resetting = false; }
 }
 
 function createTray() {
@@ -458,7 +559,8 @@ app.whenReady().then(async () => {
   if (other) { await blockedBy(other); return; }
   repairStartMenuShortcut();
   try { await startGateway(); } catch (e) {
-    dialog.showErrorBox(T('Rotaz não conseguiu iniciar'), i18n ? i18n.tr(lang(), e) : e.message);
+    // `tech` (só nos erros da chave mestra) é o detalhe para quem for pedir ajuda; não contém segredos.
+    dialog.showErrorBox(T('Rotaz não conseguiu iniciar'), (i18n ? i18n.tr(lang(), e) : e.message) + (e.tech ? `\n\n${e.tech}` : ''));
     app.exit(1);
     return;
   }

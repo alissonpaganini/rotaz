@@ -100,7 +100,13 @@ export function createServer({ dataDir, host, port, quiet = false, desktop = fal
     await log.close();
   };
 
-  return { store, metrics, budget, log, gateway, listen, close, keySource: source, setupFile: admin.setupFile, get setupToken() { return admin.setupToken(); } };
+  return {
+    store, metrics, budget, log, gateway, listen, close, keySource: source, setupFile: admin.setupFile,
+    /** Código de primeiro acesso em vigor (null depois que a senha é criada). */
+    get setupToken() { return admin.setupToken(); },
+    /** Redefine a senha do painel (menu da bandeja do app) e devolve o código para criar a nova. */
+    resetPassword: () => admin.resetPassword(),
+  };
 }
 
 function openBrowser(url) {
@@ -117,7 +123,16 @@ function arg(name) {
 
 async function main() {
   const dataDir = path.resolve(arg('--data') ?? process.env.GATEWAY_DATA_DIR ?? path.join(ROOT, 'data'));
-  const app = createServer({ dataDir, host: arg('--host'), port: arg('--port') ? Number(arg('--port')) : undefined });
+  let app;
+  try { app = createServer({ dataDir, host: arg('--host'), port: arg('--port') ? Number(arg('--port')) : undefined }); }
+  catch (e) {
+    if (e.code !== 'DPAPI_UNAVAILABLE') throw e;
+    // Windows sem PowerShell utilizável: explica o motivo em vez de um rastro de pilha. Só na criação da chave
+    // (Protect) existe a saída pela variável; com a chave já criada, trocar a origem deixaria os segredos ilegíveis.
+    console.error(e.message + (e.tech ? `\n(${e.tech})` : ''));
+    if (e.op === 'Protect') console.error('Alternativa: defina a variável de ambiente GATEWAY_MASTER_KEY com 32 caracteres ou mais (guarde-a: sem ela as chaves salvas não abrem) e inicie o Rotaz de novo.');
+    process.exit(1);
+  }
   try { await app.listen(); }
   catch (e) {
     console.error(e.code === 'EADDRINUSE' ? `A porta ${app.store.server.port} já está em uso. Use --port ou encerre o outro processo.` : e.message);

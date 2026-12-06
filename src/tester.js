@@ -130,7 +130,7 @@ export async function testProvider(store, providerId, { modelId, upstream, keyId
 
   if (up.status < 200 || up.status >= 300) {
     const err = up.errorBody ?? parseUpstreamError(up.status, await readBody(up, clock).catch(() => ''));
-    const hint = account.explain(up.status, err.message);
+    const hint = account.explain(up.status, err.message, p);
     const status = hint?.status ?? classifyHttp(up.status, err.message);
     const refused = status === 'auth_failed' || status === 'verify_account';
     step(K('Autenticação'), !refused, refused ? K('credencial recusada') : K('aceita'));

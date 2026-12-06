@@ -261,6 +261,21 @@ SPECS.deepseek = {
     },
   },
   headers: (c) => ({ 'x-dsh-auth-token': c.accessToken, 'anthropic-version': '2023-06-01', 'user-agent': DSH_AGENT }),
+  /** 402: a conta conectada está sem saldo na plataforma (o saldo de outra conta da DeepSeek não vale para esta). */
+  noBalance: 'A DeepSeek diz que esta conta está sem saldo. Cada conta conectada usa o próprio saldo: confira a coluna Saldo do provedor e recarregue em platform.deepseek.com com o mesmo e-mail.',
+  /**
+   * Saldo que a DeepSeek enxerga nesta conta: carteiras de recarga e de bônus, como o painel do Harness mostra.
+   * O pedido é cobrado daí; com tudo zerado, a API responde 402 (Insufficient Balance).
+   */
+  async balance(cred, http) {
+    const r = await http(`${DSH_PLATFORM}/api/v0/users/get_user_summary`, { headers: { ...dshClient(), 'x-dsh-auth-token': cred.accessToken, 'user-agent': DSH_AGENT } });
+    const d = r.json?.data;
+    if (r.status !== 200 || r.json?.code !== 0 || d?.biz_code !== 0) throw new Error(withReason(`A DeepSeek não informou o saldo (HTTP ${r.status}).`, r));
+    const wallets = (list) => (Array.isArray(list) ? list : [])
+      .filter((w) => (w?.currency === 'USD' || w?.currency === 'CNY') && Number.isFinite(Number(w.balance)))
+      .map((w) => ({ currency: w.currency, amount: Number(w.balance) }));
+    return { recharge: wallets(d.biz_data?.normal_wallets), bonus: wallets(d.biz_data?.bonus_wallets) };
+  },
 };
 
 // ---------- Tencent: CodeBuddy CN, CodeBuddy Intl e WorkBuddy ----------

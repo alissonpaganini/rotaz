@@ -1,5 +1,5 @@
-// Ponte mínima entre o painel e a janela. Expõe só os controles da janela, a preferência de fechar e a abertura:
-// nada de Node, arquivos ou rede.
+// Ponte mínima entre o painel e a janela. Expõe só os controles da janela, a preferência de fechar, a abertura e
+// o salvamento do backup (num caminho que a pessoa escolhe na janela do sistema): nada de Node, arquivos ou rede.
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('rotazDesktop', {
@@ -19,4 +19,6 @@ contextBridge.exposeInMainWorld('rotazDesktop', {
   updateState: () => ipcRenderer.invoke('rotaz:update'),
   updateAction: (action) => ipcRenderer.invoke('rotaz:update', action),
   onUpdate: (cb) => ipcRenderer.on('rotaz:update', (_e, state) => cb(state)),
+  // Exportar perfil: o app pergunta onde salvar (janela do sistema) e grava. O painel não escolhe o caminho.
+  saveProfile: (text, name) => ipcRenderer.invoke('rotaz:save-profile', text, name),
 });

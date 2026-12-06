@@ -156,6 +156,8 @@ export class Store extends EventEmitter {
   get hasPassword() { return !!this.c.admin.passHash; }
   checkPassword(password) { return this.hasPassword && verifyPassword(String(password ?? ''), this.c.admin.passHash); }
   setPassword(password) { this.transact(() => { this.c.admin.passHash = hashPassword(password); }); }
+  /** Esqueci a senha (bandeja do app): o painel volta ao primeiro acesso. */
+  clearPassword() { this.transact(() => { this.c.admin.passHash = null; }); }
   gatewayToken() { return this.vault.decrypt(this.c.gateway.tokenEnc, 'gateway-token'); }
 
   get server() { return this.c.server; }

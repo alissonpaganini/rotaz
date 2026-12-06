@@ -40,8 +40,67 @@ const PLUGIN_TYPE_GEMINI = 2;
 const PLATFORM = { UNSPECIFIED: 0, DARWIN_AMD64: 1, DARWIN_ARM64: 2, LINUX_AMD64: 3, LINUX_ARM64: 4, WINDOWS_AMD64: 5 };
 
 // O IDE nativo se apresenta como build macOS: o backend espera essa impressão digital,
-// independente de onde o Rotaz roda.
-const UA = 'antigravity/ide/2.5.5 darwin/arm64';
+// independente de onde o Rotaz roda. A versão é resolvida no feed oficial de atualização
+// (o mesmo que o IDE consulta): uma versão fixa e desatualizada entrega o cliente.
+const UA_OS_ARCH = 'darwin/arm64';
+const IDE_VERSION_FLOOR = '2.5.5';
+const IDE_VERSION_TTL = 6 * 3600 * 1000;
+const VERSION_FEED = 'https://antigravity-auto-updater-974169037036.us-central1.run.app/releases';
+
+// Identidades separadas: o tráfego de conteúdo fala como a IDE; o de OAuth (token, userinfo)
+// passa pela biblioteca google-api-nodejs-client, que leva a própria assinatura.
+const IDE_NODE_API_CLIENT = 'google-api-nodejs-client/10.3.0';
+const IDE_NODE_RUNTIME = 'gl-node/22.21.1';
+
+let ideVersionCache = { at: 0, version: IDE_VERSION_FLOOR };
+
+const semverOf = (v) => String(v ?? '').match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1, 4).map(Number) ?? null;
+const newerThan = (a, b) => {
+  const x = semverOf(a), y = semverOf(b);
+  if (!x || !y) return false;
+  return (x[0] - y[0]) || (x[1] - y[1]) || (x[2] - y[2]) > 0;
+};
+
+/** Versão atual do IDE (cache de 6 h; nunca abaixo do piso 2.5.5, que é o mínimo que o backend cota). */
+export function ideVersion() { return ideVersionCache.version; }
+
+/** Consulta o feed oficial de releases e guarda a versão mais nova (silencioso em falha de rede). */
+export async function resolveIdeVersion() {
+  if (Date.now() - ideVersionCache.at < IDE_VERSION_TTL) return ideVersionCache.version;
+  try {
+    const up = await send({ url: VERSION_FEED, method: 'GET', headers: { 'user-agent': oauthUserAgent() }, timeoutMs: 5000 });
+    const j = safeParse(await readText(up.stream, 1024 * 1024));
+    let best = null;
+    if (Array.isArray(j)) {
+      for (const e of j) {
+        const v = e?.version;
+        if (semverOf(v) && (!best || newerThan(v, best))) best = v;
+      }
+    }
+    // Piso: o backend só distribui cotas de modelos novos para clientes >= 2.5.5.
+    if (best && !newerThan(IDE_VERSION_FLOOR, best)) ideVersionCache = { at: Date.now(), version: best };
+  } catch { /* feed fora do ar: segue com a última conhecida */ }
+  return ideVersionCache.version;
+}
+
+const ideUserAgent = () => `antigravity/ide/${ideVersion()} ${UA_OS_ARCH}`;
+const oauthUserAgent = () => `antigravity/${ideVersion()} ${UA_OS_ARCH} ${IDE_NODE_API_CLIENT}`;
+
+/** Cabeçalhos de conteúdo (Cloud Code): sem `accept` — o cliente nativo não envia. */
+const contentHeaders = (token) => ({
+  authorization: `Bearer ${token}`,
+  'content-type': 'application/json',
+  'user-agent': ideUserAgent(),
+  accept: null,
+});
+
+/** Cabeçalhos de OAuth (token/userinfo): assinatura da biblioteca Node do Google. */
+const oauthHeaders = () => ({
+  'content-type': 'application/x-www-form-urlencoded',
+  'user-agent': oauthUserAgent(),
+  'x-goog-api-client': IDE_NODE_RUNTIME,
+  accept: 'application/json',
+});
 
 const POSTEXCHANGE_TIMEOUT_MS = 8000;
 const REFRESH_MARGIN_MS = 60000;
@@ -112,7 +171,7 @@ async function tokenRequest(params) {
   const up = await send({
     url: TOKEN_URL,
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': UA },
+    headers: oauthHeaders(),
     body: new URLSearchParams(params).toString(),
     timeoutMs: 20000,
   });
@@ -147,7 +206,8 @@ function refreshRequest(refreshToken) {
 // ---------- projectId ----------
 
 const projectIdOf = (data) => {
-  const p = data?.cloudaicompanionProject;
+  // loadCodeAssist traz no topo; a resposta assentada do onboardUser (operação longa) traz aninhado em `response`.
+  const p = data?.cloudaicompanionProject ?? data?.response?.cloudaicompanionProject;
   if (typeof p === 'string') return p.trim();
   if (p && typeof p === 'object' && typeof p.id === 'string') return p.id.trim();
   return '';
@@ -158,13 +218,26 @@ const tierOf = (data) => {
   return typeof t === 'string' && t ? t : 'legacy-tier';
 };
 
-async function postJson(url, token, body, timeoutMs = POSTEXCHANGE_TIMEOUT_MS) {
-  const up = await send({
+/**
+ * Projetos "de encaixe" que o backend devolve mas que não servem no header `x-goog-user-project`:
+ * com eles o Google responde 403 "Caller does not have required permission to use project" — o
+ * cliente nativo omite o header nesses casos.
+ */
+const PLACEHOLDER_PROJECTS = new Set(['aicode-consumers', 'test-project', 'project-id']);
+const headerProject = (projectId) => (projectId && !PLACEHOLDER_PROJECTS.has(projectId) ? projectId : null);
+
+async function postJson(url, token, body, timeoutMs = POSTEXCHANGE_TIMEOUT_MS, project = null) {
+  // A IDE nativa manda o header de projeto de cota; alguns projetos o recusam (403) e aí
+  // segue sem ele — igual ao cliente oficial, que reintenta uma vez sem o header.
+  const hp = headerProject(project);
+  const attempt = (withProject) => send({
     url,
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': UA },
+    headers: { ...contentHeaders(token), ...(withProject && hp && { 'x-goog-user-project': hp }) },
     body,
     timeoutMs,
   });
+  let up = await attempt(true);
+  if (up.status === 403 && hp) up = await attempt(false);
   const text = await readText(up.stream, 4 * 1024 * 1024);
   if (up.status !== 200) throw new Error(`HTTP ${up.status}: ${googleError(text)}`);
   return safeParse(text) ?? {};
@@ -174,7 +247,6 @@ async function postJson(url, token, body, timeoutMs = POSTEXCHANGE_TIMEOUT_MS) {
 export async function discoverProject(accessToken) {
   const meta = metadata();
   const load = () => postJson(`${BOOTSTRAP_BASE}/v1internal:loadCodeAssist`, accessToken, { metadata: meta });
-
   let data;
   try { data = await load(); } catch (e) { return { projectId: '', tier: 'legacy-tier', error: e.message }; }
 
@@ -182,24 +254,30 @@ export async function discoverProject(accessToken) {
   let tier = tierOf(data);
   if (projectId) return { projectId, tier };
 
-  // Conta sem projeto: onboardUser cria. A resposta costuma vir done:false (operação longa),
-  // então o loadCodeAssist SEMPRE roda de novo — inclusive no caminho de sucesso.
+  // Conta sem projeto: onboardUser cria, mas é operação longa — enquanto o projeto não aparece
+  // (e o loadCodeAssist não o mostra) o MESMO onboard é reenviado, como o cliente nativo faz.
+  let error = '';
+  const onboard = () => postJson(`${BOOTSTRAP_BASE}/v1internal:onboardUser`, accessToken, { tier_id: tier, metadata: meta });
   try {
-    const r = await postJson(`${BOOTSTRAP_BASE}/v1internal:onboardUser`, accessToken, { tier_id: tier, metadata: meta });
-    projectId = projectIdOf(r);
-  } catch { /* segue para a redescoberta */ }
+    projectId = projectIdOf(await onboard());
+  } catch (e) { error = e.message; }
 
-  for (let i = 0; i < 3 && !projectId; i++) {
+  for (let i = 0; i < 4 && !projectId; i++) {
     // Jitter: um laço apertado parece automação para o backend.
-    await new Promise((r) => setTimeout(r, 3000 + Math.random() * 4000));
-    try { const again = await load(); projectId = projectIdOf(again); tier = tierOf(again); } catch { break; }
+    await new Promise((r) => setTimeout(r, 2000 + Math.random() * 2500));
+    try {
+      const again = await load();
+      projectId = projectIdOf(again);
+      tier = tierOf(again);
+      if (!projectId && again?.done === false) projectId = projectIdOf(await onboard());
+    } catch (e) { if (!error) error = e.message; break; }
   }
-  return { projectId, tier };
+  return { projectId, tier, error: projectId ? '' : error };
 }
 
 export async function fetchUserInfo(accessToken) {
   try {
-    const up = await send({ url: `${USERINFO_URL}?alt=json`, method: 'GET', headers: { authorization: `Bearer ${accessToken}`, 'user-agent': UA }, timeoutMs: POSTEXCHANGE_TIMEOUT_MS });
+    const up = await send({ url: `${USERINFO_URL}?alt=json`, method: 'GET', headers: { ...oauthHeaders(), authorization: `Bearer ${accessToken}`, 'content-type': null }, timeoutMs: POSTEXCHANGE_TIMEOUT_MS });
     const j = safeParse(await readText(up.stream, 256 * 1024));
     return { email: typeof j?.email === 'string' ? j.email : undefined };
   } catch { return {}; }
@@ -212,7 +290,8 @@ export async function fetchUserInfo(accessToken) {
  * só é renovado perto de expirar; refreshes concorrentes da mesma conta compartilham uma promise.
  */
 export function refreshCredential(store, provider, keyRecord, stored) {
-  const cached = keyRecord.accessEnc && keyRecord.expiresAt > Date.now() + REFRESH_MARGIN_MS;
+  // Sem projeto o pedido sairia e voltaria 403 "sem licença": renovar sempre, para a descoberta rodar.
+  const cached = stored.projectId && keyRecord.accessEnc && keyRecord.expiresAt > Date.now() + REFRESH_MARGIN_MS;
   if (cached) return Promise.resolve({ token: store.vault.decrypt(keyRecord.accessEnc, `access:${provider.id}:${keyRecord.id}`), projectId: stored.projectId, email: stored.email });
 
   const running = inflight.get(keyRecord.id);
@@ -243,7 +322,15 @@ export function refreshCredential(store, provider, keyRecord, stored) {
 export async function credentialFor(store, provider, keyRecord) {
   const stored = store.credentialOf(provider, keyRecord);
   if (!stored?.refreshToken) throw new LocalError('A conta {0} não tem refresh token. Conecte a conta de novo.', keyRecord.label);
-  return refreshCredential(store, provider, keyRecord, stored);
+  const cred = await refreshCredential(store, provider, keyRecord, stored);
+  // Sem projeto, o backend responde 403 "sem licença" sem dizer o porquê: avisa aqui.
+  if (!cred.projectId) {
+    const d = await discoverProject(cred.token).catch(() => ({}));
+    if (d.projectId) { store.saveCredential(provider.id, keyRecord.id, { refreshToken: stored.refreshToken, projectId: d.projectId, email: stored.email, accessToken: cred.token, expiresAt: Date.now() + 3000e3 }); return { ...cred, projectId: d.projectId }; }
+    const hint = explainError(403, d.error ?? '');
+    throw new LocalError('A conta {0} ainda não tem projeto no Cloud Code. {1}', keyRecord.label, hint?.message.message ?? 'Abra o Antigravity oficial com o mesmo e-mail, conclua a verificação e teste de novo.');
+  }
+  return cred;
 }
 
 /**
@@ -252,8 +339,16 @@ export async function credentialFor(store, provider, keyRecord) {
  */
 export function explainError(status, message) {
   // O Google trava a conta até ela passar por uma verificação feita no app oficial.
-  if (/verify your account/i.test(message)) {
+  if (/verify your account|validation_required/i.test(message)) {
     return { status: 'verify_account', message: new LocalError('O Google pediu para verificar esta conta ("{0}"). Abra o Antigravity oficial com o mesmo e-mail, conclua a verificação que ele mostrar e teste de novo aqui. Enquanto isso, as outras contas conectadas continuam atendendo.', message) };
+  }
+  // Conta sem plano elegível (ou sem projeto): o Cloud Code responde como se não houvesse licença.
+  if (/valid license of this product|subscription_required/i.test(message)) {
+    return { status: 'no_subscription', message: new LocalError('Esta conta não tem plano elegível no Google: abra o Antigravity oficial com o mesmo e-mail, conclua a verificação/entrada no plano e teste de novo aqui. As outras contas conectadas continuam atendendo.') };
+  }
+  // Conta fora dos Termos de Serviço do Antigravity.
+  if (/tos_violation|violation of terms/i.test(message)) {
+    return { status: 'tos_violation', message: new LocalError('O Google desativou o Antigravity nesta conta por violação dos Termos de Serviço. Recorra pelo formulário que o app oficial mostra e, enquanto isso, use outra conta.') };
   }
   // Modelo que a conta não tem no plano: o endereço está certo, o modelo é que não está liberado.
   if (status === 404) {
@@ -265,12 +360,23 @@ export function explainError(status, message) {
 /** A chamada ao Cloud Code para um pedido já no formato Gemini: endereço fixo, cabeçalhos da IDE e envelope da conta. */
 export function cloudCodeCall(cred, model, request) {
   if (!cred?.token) throw new LocalError('Credencial Antigravity sem token de acesso.');
+  const accountKey = cred.email ?? cred.projectId;
+  // Modo VALIDATED é o que a IDE nativa usa quando há ferramentas; AUTO só existe na API pública.
+  const req = request.tools?.length && request.toolConfig?.functionCallingConfig?.mode === 'AUTO'
+    ? { ...request, toolConfig: { functionCallingConfig: { mode: 'VALIDATED' } } }
+    : request;
   return {
     url: STREAM_URL,
-    headers: { authorization: `Bearer ${cred.token}`, 'user-agent': UA },
-    payload: envelope({ projectId: cred.projectId, model, request, sessionId: sessionIdFor(cred.email ?? cred.projectId) }),
+    // O projeto de cota no header é a impressão digital da IDE; projetos de encaixe
+    // (aicode-consumers…) e contas cujo projeto o recusa (403) passam a mandar sem ele.
+    headers: { ...contentHeaders(cred.token), ...(headerProject(cred.projectId) && !noQuotaProject.has(accountKey) && { 'x-goog-user-project': headerProject(cred.projectId) }) },
+    payload: envelope({ projectId: cred.projectId, model, request: req, sessionId: sessionIdFor(accountKey) }),
   };
 }
+
+/** Contas que o Cloud Code recusou com o header de projeto de cota: passam a omiti-lo. */
+const noQuotaProject = new Set();
+export function markQuotaProjectDropped(accountKey) { if (accountKey) noQuotaProject.add(accountKey); }
 
 // ---------- sessão e envelope ----------
 
@@ -296,13 +402,14 @@ function requestId() {
  * Envelope do Cloud Code. O corpo do cliente nunca chega cru aqui: `request` já é o formato Gemini.
  */
 export function envelope({ projectId, model, request, sessionId }) {
+  // Ordem dos campos como no cliente nativo: project, requestId, request, model, userAgent, requestType.
   return {
     project: projectId,
     requestId: requestId(),
+    request: { ...request, sessionId },
     model,
     userAgent: 'antigravity',
     requestType: 'agent',
-    request: { ...request, sessionId },
     // Sem `labels`: o backend recusa o campo ("Unknown name labels: Cannot find field", HTTP 400).
   };
 }
@@ -319,7 +426,7 @@ const intOrNull = (v) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(
 export async function fetchModelCatalog(cred) {
   for (const base of [RUNTIME_BASE, BOOTSTRAP_BASE]) {
     try {
-      const data = await postJson(`${base}/v1internal:fetchAvailableModels`, cred.token, { project: cred.projectId || undefined }, 15000);
+      const data = await postJson(`${base}/v1internal:fetchAvailableModels`, cred.token, { project: cred.projectId || undefined }, 15000, cred.projectId || null);
       const entries = Object.entries(data?.models ?? {});
       if (!entries.length) continue;
       const rows = {};

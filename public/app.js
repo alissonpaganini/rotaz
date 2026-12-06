@@ -26,7 +26,7 @@ const { analyzeAlias, aliasSuggestions, bestAlias } = await import('/alias.js').
   aliasSuggestions: () => [], bestAlias: () => 'claude-modelo',
 }));
 
-const state = { view: 'overview', sub: [], provider: null, tests: {}, timer: null, sel: {}, live: {}, mfilter: {}, aliases: [], runs: new Map(), catalog: null, quota: {}, quotaReloaded: new Set() };
+const state = { view: 'overview', sub: [], provider: null, tests: {}, timer: null, sel: {}, live: {}, mfilter: {}, aliases: [], runs: new Map(), catalog: null, quota: {}, balance: {}, quotaReloaded: new Set() };
 
 // ---------- DOM ----------
 function h(tag, attrs, ...kids) {
@@ -263,7 +263,8 @@ function dialog({ title, sub, body, submitLabel = L('Salvar'), submit, danger, w
     e.preventDefault();
     error.textContent = '';
     go.disabled = true;
-    try { await submit(); close(); } catch (err) { error.textContent = err.message; go.disabled = false; }
+    // submit pode devolver false para manter o diálogo aberto (ex.: a pessoa cancelou a janela de salvar)
+    try { if ((await submit()) === false) go.disabled = false; else close(); } catch (err) { error.textContent = err.message; go.disabled = false; }
   } },
   h('div', { class: 'dlg-head' }, h('h2', {}, title), sub && h('p', { class: 'small' }, sub)),
   h('div', { class: 'dlg-body stack tight' }, body, error),
@@ -396,7 +397,7 @@ function updateAction(u) {
   return null;
 }
 
-/** Salva um arquivo pelo navegador (no app, o sistema pergunta onde guardar). */
+/** Salva um arquivo pelo navegador, como download. No app, o backup vai por desk.saveProfile. */
 function saveFile(text, name) {
   const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
   const a = h('a', { href: url, download: name });
@@ -424,7 +425,15 @@ function exportProfileDialog() {
       if (withKeys.checked && pw.value !== pw2.value) throw new Error(L('As senhas não são iguais.'));
       const file = await api('POST', '/api/backup/export', withKeys.checked ? { password: pw.value } : {});
       const d = new Date(), pad = (n) => String(n).padStart(2, '0');
-      saveFile(JSON.stringify(file, null, 2), `rotaz-perfil-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`);
+      const text = JSON.stringify(file, null, 2), name = `rotaz-perfil-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+      if (desk?.saveProfile) {
+        // No app, a janela de salvar é do sistema. Cancelar nela deixa este diálogo aberto, sem aviso de sucesso.
+        const r = await desk.saveProfile(text, name).catch((e) => { throw new Error(String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); });
+        if (!r?.saved) return false;
+        toast(withKeys.checked ? L('Perfil salvo com as chaves em {0}', r.name) : L('Perfil salvo sem as chaves em {0}', r.name));
+        return;
+      }
+      saveFile(text, name);
       toast(withKeys.checked ? L('Perfil exportado com as chaves') : L('Perfil exportado sem as chaves'));
     },
   });
@@ -1714,8 +1723,9 @@ function providerDetail(p, routing) {
       isOauth ? button(isGoogle ? L('Conectar conta Google') : L('Conectar conta'), () => connectAccount(p), 'sm', { icon: 'plus' })
         : p.authScheme !== 'none' ? button(L('Adicionar chave'), () => keyDialog(p), 'sm', { icon: 'plus' }) : null,
       p.authScheme === 'none' && !isOauth ? h('div', { class: 'empty-state' }, L('Este provedor não usa autenticação.'))
-        : p.keys.length ? tableEl([L('Identificação'), isOauth ? L('Conta') : L('Final'), L('Ativa'), { t: '', cls: 'actions' }], p.keys.map((k) => h('tr', {},
+        : p.keys.length ? tableEl([L('Identificação'), isOauth ? L('Conta') : L('Final'), p.balance && L('Saldo'), L('Ativa'), { t: '', cls: 'actions' }].filter(Boolean), p.keys.map((k) => h('tr', {},
           h('td', {}, k.label), h('td', { class: 'mono muted' }, k.hint),
+          p.balance && balanceCell(p, k),
           h('td', {}, toggle(k.enabled, async (v) => { await api('PUT', `/api/providers/${p.id}/keys/${k.id}`, { enabled: v }).catch(fail); route(); }, L('Ativar {0}', k.label))),
           h('td', { class: 'actions' }, moreButton([
             { label: isOauth ? L('Testar esta conta') : L('Testar esta chave'), icon: 'flask', onClick: () => runTest(p, { keyId: k.id }, k.label) },
@@ -2118,6 +2128,37 @@ async function loadQuota(p, cells) {
   // Na primeira leitura o servidor grava o contexto que o Google informou: recarrega uma vez para mostrar o selo 1M.
   const filled = p.models.some((m) => m.contextWindow == null && entry.models?.[m.id]?.context);
   if (filled && !state.quotaReloaded.has(p.id)) { state.quotaReloaded.add(p.id); route(); }
+}
+
+/** Saldo das contas de um provedor (o servidor guarda por 1 minuto); um pedido só para todas as linhas. */
+const balanceOf = (p) => {
+  const cur = state.balance[p.id];
+  if (cur && Date.now() - cur.at < 60000) return cur.promise;
+  const promise = api('GET', `/api/providers/${p.id}/balance`).catch((e) => ({ accounts: [], error: e.message }));
+  state.balance[p.id] = { at: Date.now(), promise };
+  return promise;
+};
+/**
+ * Célula do saldo de uma conta: o que a própria plataforma diz ter nas carteiras de recarga e de bônus. É desse
+ * saldo que cada pedido é cobrado; zerado, a API recusa com "sem saldo" mesmo que outra conta tenha saldo.
+ */
+function balanceCell(p, k) {
+  const td = h('td', {}, h('span', { class: 'small muted' }, '…'));
+  balanceOf(p).then((r) => {
+    const a = r.accounts?.find((x) => x.keyId === k.id);
+    if (!a || a.error) { td.replaceChildren(h('span', { class: 'small muted', 'data-tip': a?.error ?? r.error ?? L('A plataforma não informou o saldo.') }, '—')); return; }
+    const money = (w) => new Intl.NumberFormat(currentLang(), { style: 'currency', currency: w.currency }).format(w.amount);
+    const recharge = a.recharge ?? [], bonus = a.bonus ?? [];
+    const total = [...recharge, ...bonus].reduce((n, w) => n + Math.max(0, w.amount), 0);
+    const tip = [
+      recharge.length ? L('Recarga: {0}', recharge.map(money).join(' + ')) : L('Sem recarga'),
+      bonus.length ? L('Bônus: {0}', bonus.map(money).join(' + ')) : L('Sem bônus'),
+    ].join(' · ');
+    if (total <= 0) { td.replaceChildren(badge(L('Sem saldo'), 'neg', `${tip}. ${L('A plataforma recusa os pedidos desta conta até ela ter saldo.')}`)); return; }
+    const shown = [...recharge, ...bonus].filter((w) => w.amount > 0).map(money).join(' + ');
+    td.replaceChildren(badge(shown, 'pos', tip));
+  });
+  return td;
 }
 
 function modelsPanel(p, routing) {
@@ -3620,7 +3661,11 @@ async function boot() {
   if (s.news) whatsNew(s.news);
 }
 
-window.addEventListener('hashchange', () => { if (document.getElementById('sheet')) route(); });
+window.addEventListener('hashchange', () => {
+  // Código de primeiro acesso chegando com o painel já aberto (senha redefinida pela bandeja do app): recomeça do zero.
+  if (new URLSearchParams(location.hash.slice(1)).has('setup')) { location.reload(); return; }
+  if (document.getElementById('sheet')) route();
+});
 let relayout;
 window.addEventListener('resize', () => { paintNav(); clearTimeout(relayout); relayout = setTimeout(() => layoutLabels(document), 120); });
 
