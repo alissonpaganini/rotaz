@@ -13,7 +13,7 @@ Pegue o arquivo do seu sistema na [Release mais recente](https://github.com/alis
 | Sistema | Arquivo |
 | --- | --- |
 | Windows 10/11 | `Rotaz-<versão>-Windows-x64-Setup.exe` |
-| macOS (Apple Silicon e Intel) | `Rotaz-<versão>-macOS-universal.dmg` |
+| macOS 13 ou mais novo (Apple Silicon e Intel) | `Rotaz-<versão>-macOS-universal.dmg` |
 | Ubuntu / Debian | `Rotaz-<versão>-Linux-amd64.deb` |
 | Outros Linux (x64) | `Rotaz-<versão>-Linux-x86_64.AppImage` |
 
@@ -24,6 +24,8 @@ Os instaladores ainda não têm assinatura digital, então o sistema pede confir
 - **Linux:** instale o `.deb` com `sudo apt install ./Rotaz-*.deb`. Para o AppImage, rode `chmod +x Rotaz-*.AppImage` (no Ubuntu 22.04 ou mais novo pode faltar o FUSE 2: `libfuse2t64`).
 
 No Windows, o app se atualiza sozinho. No macOS e no Linux, ele mostra o link para baixar.
+
+O app pede o macOS 13 (Ventura) ou mais novo. Em versões anteriores do macOS, [rode o Rotaz pelo código-fonte](#rodar-pelo-código-fonte).
 
 ## Começo rápido
 
@@ -45,13 +47,27 @@ Junte isso ao `~/.claude/settings.json` (faça uma cópia do arquivo antes).
 
 ### Rodar pelo código-fonte
 
-Requer Node 20.11 ou superior. Nenhuma dependência para instalar.
+Requer Node 20.11 ou superior. Nenhuma dependência para instalar. No macOS 11 ou 12, instale o Node 22: o Node 24 pede o macOS 13.5.
 
 ```bash
 npm start
 ```
 
 O painel abre em <http://127.0.0.1:8787/>. No Windows, dê dois cliques em `Iniciar.cmd`.
+
+### Esqueceu a senha do painel?
+
+Não existe conta online, então não há recuperação por e-mail. A partir da versão 1.2.1, o próprio app redefine a senha:
+
+1. Clique com o botão direito no ícone do Rotaz na bandeja do sistema, perto do relógio (no macOS, na barra de menus).
+2. Escolha **Redefinir a senha do painel…** e confirme.
+3. O Rotaz abre a tela para criar a senha nova.
+
+Provedores, chaves de API, rotas e o token do gateway continuam como estão.
+
+Rodando pelo código-fonte: pare o Rotaz, abra o `config.json` na pasta de dados (`data/` por padrão), troque o valor de `passHash` (dentro de `admin`) por `null` e inicie de novo. O terminal mostra o link de primeiro acesso, onde você cria a senha nova.
+
+Não apague a pasta de dados nem os arquivos que começam com `master.`: sem eles, as chaves salvas não abrem.
 
 ## Recursos
 

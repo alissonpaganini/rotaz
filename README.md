@@ -13,7 +13,7 @@ Grab the file for your system from the [latest release](https://github.com/aliss
 | System | File |
 | --- | --- |
 | Windows 10/11 | `Rotaz-<version>-Windows-x64-Setup.exe` |
-| macOS (Apple Silicon and Intel) | `Rotaz-<version>-macOS-universal.dmg` |
+| macOS 13 or later (Apple Silicon and Intel) | `Rotaz-<version>-macOS-universal.dmg` |
 | Ubuntu / Debian | `Rotaz-<version>-Linux-amd64.deb` |
 | Other Linux (x64) | `Rotaz-<version>-Linux-x86_64.AppImage` |
 
@@ -24,6 +24,8 @@ The installers aren't code-signed yet, so your system asks for confirmation the 
 - **Linux:** install the `.deb` with `sudo apt install ./Rotaz-*.deb`. For the AppImage, run `chmod +x Rotaz-*.AppImage` (Ubuntu 22.04+ may need FUSE 2: `libfuse2t64`).
 
 On Windows, the app updates itself. On macOS and Linux, it shows you the download link.
+
+The app needs macOS 13 (Ventura) or later. On older versions of macOS, [run Rotaz from source](#run-from-source).
 
 ## Quick start
 
@@ -45,13 +47,27 @@ Add this to `~/.claude/settings.json` (back the file up first).
 
 ### Run from source
 
-Requires Node 20.11 or later. No dependencies to install.
+Requires Node 20.11 or later. No dependencies to install. On macOS 11 or 12, install Node 22: Node 24 needs macOS 13.5.
 
 ```bash
 npm start
 ```
 
 The panel opens at <http://127.0.0.1:8787/>. On Windows, double-click `Iniciar.cmd`.
+
+### Forgot the panel password?
+
+There is no online account, so there is no recovery by email. From version 1.2.1, the app resets it:
+
+1. Right-click the Rotaz icon in the system tray, near the clock (on macOS, in the menu bar).
+2. Choose **Reset panel password…** and confirm.
+3. Rotaz opens the screen to create the new password.
+
+Providers, API keys, routes and the gateway token stay as they are.
+
+Running from source: stop Rotaz, open `config.json` in the data folder (`data/` by default), set `passHash` (inside `admin`) to `null` and start it again. The terminal prints the first-access link, where you create the new password.
+
+Don't delete the data folder or the files that start with `master.`: without them, the saved keys can't be read.
 
 ## Features
 
